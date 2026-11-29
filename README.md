@@ -1,32 +1,32 @@
 ﻿# Bateria do Redragon King Ultra M999 na bandeja do Windows
 
-Programinha que mostra a **% de bateria do mouse sem fio Redragon King Ultra M999** (pelo receptor USB 2.4 GHz) como um Ã­cone perto do relÃ³gio do Windows.
+Programinha que mostra a **% de bateria do mouse sem fio Redragon King Ultra M999** (pelo receptor USB 2.4 GHz) como um ícone perto do relógio do Windows.
 
-![PrÃ©via do Ã­cone e do painel](docs/preview.png)
+![Prévia do ícone e do painel](docs/preview.png)
 
-O Windows nÃ£o mostra a bateria desse mouse porque o receptor nÃ£o usa o padrÃ£o HID de bateria. O app oficial da Redragon mostra a bateria, mas sÃ³ com a janela aberta. Este programa faz a mesma pergunta ao mouse em segundo plano e mostra o resultado na bandeja.
+O Windows não mostra a bateria desse mouse porque o receptor não usa o padrão HID de bateria. O app oficial da Redragon mostra a bateria, mas só com a janela aberta. Este programa faz a mesma pergunta ao mouse em segundo plano e mostra o resultado na bandeja.
 
 ## Recursos
 
-- Ãcone com o nÃºmero da bateria e uma barrinha de nÃ­vel, desenhado pixel a pixel pra ficar nÃ­tido em 16Ã—16
-- Cores por nÃ­vel: normal acima de 50%, amarelo de 21% a 50%, vermelho atÃ© 20%
+- Ícone com o número da bateria e uma barrinha de nível, desenhado pixel a pixel pra ficar nítido em 16×16
+- Cores por nível: normal acima de 50%, amarelo de 21% a 50%, vermelho até 20%
 - Acompanha o tema claro ou escuro da barra de tarefas
-- Clique no Ã­cone: painel no estilo do Windows 11 com a %, a barra de bateria e a hora da Ãºltima leitura
-- NotificaÃ§Ã£o quando a bateria cai pra 20% e pra 10%
-- BotÃ£o direito: atualizar agora, iniciar com o Windows, sair
-- LÃª a cada 60 s (cada leitura leva menos de 0,1 s). Mostra `--` se o mouse estiver desligado
-- Encontra o receptor em qualquer porta USB e continua funcionando se vocÃª tirar e colocar de volta
-- NÃ£o precisa do app da Redragon nem de administrador
+- Clique no ícone: painel no estilo do Windows 11 com a %, a barra de bateria e a hora da última leitura
+- Notificação quando a bateria cai pra 20% e pra 10%
+- Botão direito: atualizar agora, iniciar com o Windows, sair
+- Lê a cada 60 s (cada leitura leva menos de 0,1 s). Mostra `--` se o mouse estiver desligado
+- Encontra o receptor em qualquer porta USB e continua funcionando se você tirar e colocar de volta
+- Não precisa do app da Redragon nem de administrador
 
 ## Compatibilidade
 
 Testado com o **Redragon King Ultra M999** no modo 2.4 GHz, receptor `VID_320F` / `PID_226F` (aparece como "2.4G Wireless Receiver"), no Windows 11.
 
-Outros mouses Redragon que usam o mesmo receptor e o mesmo app podem funcionar, mas nÃ£o foram testados. Bluetooth e cabo nÃ£o sÃ£o suportados.
+Outros mouses Redragon que usam o mesmo receptor e o mesmo app podem funcionar, mas não foram testados. Bluetooth e cabo não são suportados.
 
-## InstalaÃ§Ã£o
+## Instalação
 
-Requisitos: Windows 10 ou 11 com o .NET Framework 4.x, que jÃ¡ vem no Windows.
+Requisitos: Windows 10 ou 11 com o .NET Framework 4.x, que já vem no Windows.
 
 ```powershell
 git clone https://github.com/phfreitasf/redragon-m999-battery
@@ -35,29 +35,29 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 .\bin\MouseBattery.exe
 ```
 
-Depois, no botÃ£o direito do Ã­cone, marque **Iniciar com o Windows**.
+Depois, no botão direito do ícone, marque **Iniciar com o Windows**.
 
-> O Windows costuma esconder Ã­cones novos na setinha `^` da bandeja. Arraste o Ã­cone pra barra, ou ative em
-> ConfiguraÃ§Ãµes â†’ PersonalizaÃ§Ã£o â†’ Barra de tarefas â†’ Outros Ã­cones da bandeja do sistema.
+> O Windows costuma esconder ícones novos na setinha `^` da bandeja. Arraste o ícone pra barra, ou ative em
+> Configurações → Personalização → Barra de tarefas → Outros ícones da bandeja do sistema.
 
 ## Como funciona (protocolo)
 
 O protocolo foi descoberto capturando com o [USBPcap](https://desowin.org/usbpcap/) o que o app oficial "Redragon M999" troca com o receptor.
 
-- Interface: HID vendor-defined `MI_01 & COL02` (Usage Page `0xFF1C`, Usage `0x92`), relatÃ³rios de 64 bytes, report ID `0x04`
-- Formato do comando: `04 <cmd+len> 00 <cmd> <len> 00 â€¦` (o byte 1 Ã© a soma de `cmd` e `len`)
+- Interface: HID vendor-defined `MI_01 & COL02` (Usage Page `0xFF1C`, Usage `0x92`), relatórios de 64 bytes, report ID `0x04`
+- Formato do comando: `04 <cmd+len> 00 <cmd> <len> 00 …` (o byte 1 é a soma de `cmd` e `len`)
 
 | Passo | Envia | Recebe |
 |---|---|---|
-| Ping | `04 AA 00 AA 00 â€¦` | `04 AA 00 AA 00 00 00 00 FF â€¦` |
-| Bateria | `04 1C 00 1A 02 00 â€¦` | `04 1C 00 1A 02 00 00 00 `**`59`**` 00 â€¦` |
+| Ping | `04 AA 00 AA 00 …` | `04 AA 00 AA 00 00 00 00 FF …` |
+| Bateria | `04 1C 00 1A 02 00 …` | `04 1C 00 1A 02 00 00 00 `**`59`**` 00 …` |
 
-O 9Âº byte da resposta (Ã­ndice 8) Ã© a bateria em %. No exemplo, `0x59` = 89%.
+O 9º byte da resposta (índice 8) é a bateria em %. No exemplo, `0x59` = 89%.
 
 ## Desinstalar
 
-Clique com o botÃ£o direito no Ã­cone, desmarque "Iniciar com o Windows", clique em **Sair** e apague a pasta.
+Clique com o botão direito no ícone, desmarque "Iniciar com o Windows", clique em **Sair** e apague a pasta.
 
-## LicenÃ§a
+## Licença
 
-MIT. Projeto nÃ£o oficial, sem relaÃ§Ã£o com a Redragon.
+MIT. Projeto não oficial, sem relação com a Redragon.
