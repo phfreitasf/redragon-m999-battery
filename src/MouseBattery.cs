@@ -252,6 +252,9 @@ static class Theme {
         return light ? Color.FromArgb(16, 137, 62) : Color.FromArgb(108, 203, 95);
     }
 
+    // Logitech sem medição precisa informa só degraus; mostrar palavra em vez de número
+    public static string Word(int v) { return v < 0 ? "--" : v <= 20 ? "Baixa" : v <= 50 ? "Média" : "Boa"; }
+
     public static string FontName() {
         using (var f = new Font("Segoe UI Variable Display", 10f))
             return f.Name == "Segoe UI Variable Display" ? f.Name : "Segoe UI";
@@ -269,11 +272,11 @@ static class Theme {
 }
 
 class Flyout : Form {
-    int value = -1; DateTime? updated; readonly string font = Theme.FontName(), label;
+    int value = -1; DateTime? updated; readonly string font = Theme.FontName(), label; readonly bool coarse;
     public event Action RefreshRequested;
 
-    public Flyout(string label) {
-        this.label = label;
+    public Flyout(string label, bool coarse) {
+        this.label = label; this.coarse = coarse;
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true;
         StartPosition = FormStartPosition.Manual; DoubleBuffered = true;
         float s = DeviceDpi / 96f; ClientSize = new Size((int)(300 * s), (int)(150 * s));
@@ -319,11 +322,12 @@ class Flyout : Form {
         using (var f = new Font(font, 10.5f * s, FontStyle.Regular, GraphicsUnit.Pixel))
         using (var b = new SolidBrush(sub)) g.DrawString(label.ToUpperInvariant(), f, b, pad, pad - 2 * s);
 
-        string big = value < 0 ? "--" : value.ToString();
+        string big = value < 0 ? "--" : coarse ? Theme.Word(value) : value.ToString();
         float bigY = pad + 12 * s;
         SizeF bigSz;
         using (var f = new Font(font, 44 * s, FontStyle.Bold, GraphicsUnit.Pixel))
         using (var b = new SolidBrush(fg)) { bigSz = g.MeasureString(big, f); g.DrawString(big, f, b, pad - 6 * s, bigY); }
+        if (!coarse)
         using (var f = new Font(font, 20 * s, FontStyle.Regular, GraphicsUnit.Pixel))
         using (var b = new SolidBrush(sub)) g.DrawString("%", f, b, pad - 6 * s + bigSz.Width - 10 * s, bigY + 24 * s);
 
@@ -370,10 +374,11 @@ class BatteryIcon {
     int value = -1; DateTime? updated;
     int warnedAt = 101;
     volatile bool busy;
+    readonly bool coarse;
 
-    public BatteryIcon(string label, Func<int> read, ContextMenuStrip menu) {
-        this.label = label; this.read = read;
-        flyout = new Flyout(label);
+    public BatteryIcon(string label, Func<int> read, ContextMenuStrip menu, bool coarse) {
+        this.label = label; this.read = read; this.coarse = coarse;
+        flyout = new Flyout(label, coarse);
         tray.ContextMenuStrip = menu;
         tray.MouseClick += (s, e) => {
             if (e.Button != MouseButtons.Left) return;
@@ -403,7 +408,7 @@ class BatteryIcon {
     void Apply(int v) {
         if (v >= 0) updated = DateTime.Now;
         bool changed = v != value; value = v;
-        tray.Text = label + ": " + (v < 0 ? "sem resposta" : v + "%");
+        tray.Text = label + ": " + (v < 0 ? "sem resposta" : coarse ? "bateria " + Theme.Word(v).ToLowerInvariant() : v + "%");
         if (changed) Redraw();
         flyout.SetValue(value, updated);
 
@@ -413,14 +418,14 @@ class BatteryIcon {
             if (threshold < warnedAt) {
                 warnedAt = threshold;
                 tray.ShowBalloonTip(8000, "Bateria " + (v <= 10 ? "muito baixa" : "baixa") + ": " + label,
-                    label + " está com " + v + "%." + (v <= 10 ? " Carregue logo." : ""), ToolTipIcon.Warning);
+                    label + (coarse ? " está com bateria baixa." : " está com " + v + "%.") + (v <= 10 ? " Carregue logo." : ""), ToolTipIcon.Warning);
             }
         }
     }
 
     void Redraw() {
         var old = lastIcon;
-        lastIcon = TrayApp.RenderIcon(value, Theme.TaskbarLight);
+        lastIcon = TrayApp.RenderIcon(value, Theme.TaskbarLight, coarse);
         tray.Icon = Icon.FromHandle(lastIcon);
         if (old != IntPtr.Zero) Native.DestroyIcon(old);
     }
@@ -445,10 +450,10 @@ class TrayApp : ApplicationContext {
         var logi = Logi.FindAll();
         // Redragon: aparece se o receptor estiver conectado, ou se não houver nada da Logitech (comportamento original)
         if (Mouse.FindPath() != null || logi.Count == 0)
-            icons.Add(new BatteryIcon("Mouse Redragon", Mouse.ReadBattery, menu));
+            icons.Add(new BatteryIcon("Mouse Redragon", Mouse.ReadBattery, menu, false));
         foreach (var d in logi) {
             var dev = d;
-            icons.Add(new BatteryIcon(dev.Name, () => Logi.ReadBattery(dev), menu));
+            icons.Add(new BatteryIcon(dev.Name, () => Logi.ReadBattery(dev), menu, true));
         }
         SystemEvents.UserPreferenceChanged += (s, e) => { foreach (var i in icons) i.Restyle(); };
 
@@ -514,10 +519,24 @@ class TrayApp : ApplicationContext {
         return bmp;
     }
 
-    public static IntPtr RenderIcon(int v, bool light) {
+    // Pilha 16x16: contorno + preenchimento na cor do nível (sem número)
+    static Bitmap RenderBattery16(int v, bool light) {
+        var bmp = new Bitmap(16, 16);
+        Color edge = light ? Color.FromArgb(28, 28, 28) : Color.White;
+        for (int x = 0; x <= 13; x++) { bmp.SetPixel(x, 3, edge); bmp.SetPixel(x, 12, edge); }
+        for (int y = 3; y <= 12; y++) { bmp.SetPixel(0, y, edge); bmp.SetPixel(13, y, edge); }
+        for (int y = 6; y <= 9; y++) { bmp.SetPixel(14, y, edge); bmp.SetPixel(15, y, edge); }
+        int fill = v <= 0 ? 0 : Math.Max(2, (int)Math.Round(10 * v / 100.0));
+        Color lvl = Theme.Level(v, light);
+        for (int x = 0; x < fill; x++)
+            for (int y = 5; y <= 10; y++) bmp.SetPixel(2 + x, y, lvl);
+        return bmp;
+    }
+
+    public static IntPtr RenderIcon(int v, bool light, bool coarse) {
         int size = Math.Max(16, SystemInformation.SmallIconSize.Width);
-        if (size % 16 == 0) {
-            using (var px = RenderPixel16(v, light)) {
+        if (size % 16 == 0 || coarse) {
+            using (var px = coarse ? RenderBattery16(v, light) : RenderPixel16(v, light)) {
                 if (size == 16) return px.GetHicon();
                 using (var big = new Bitmap(size, size))
                 using (var g = Graphics.FromImage(big)) {

@@ -60,6 +60,7 @@ Também lê teclados e mouses Logitech ligados num receptor Unifying, Nano ou Li
 
 - Protocolo: HID++ nas coleções vendor `0xFF00` (relatório curto `0x10` e longo `0x11`), slots 1–6 do receptor
 - Bateria: feature `0x1004` (Unified Battery) ou `0x1000` (Battery Status), byte 4 da resposta = %
+- Muitos aparelhos só informam degraus aproximados (ex.: 70, 30, 5), então o app mostra **Boa** (> 50), **Média** (21–50) ou **Baixa** (≤ 20) e um ícone de pilha, sem número
 - Não suportado: receptor Bolt, aparelhos HID++ 1.0 antigos e os que só informam a tensão (`0x1001`)
 - Os aparelhos são procurados quando o app abre. Se você parear um novo, reinicie o app
 - Diagnóstico no console: `tools\Listar.cs` (o comando de compilação está no topo do arquivo)

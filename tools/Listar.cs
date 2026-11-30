@@ -6,6 +6,6 @@ static class Listar {
         Console.WriteLine("Redragon M999: " + (Mouse.FindPath() == null ? "receptor não encontrado" : Mouse.ReadBattery() + "%"));
         var devs = Logi.FindAll();
         if (devs.Count == 0) Console.WriteLine("Logitech: nenhum aparelho pareado encontrado");
-        foreach (var d in devs) Console.WriteLine(d.Name + " (slot " + d.Slot + "): " + Logi.ReadBattery(d) + "%");
+        foreach (var d in devs) { int v = Logi.ReadBattery(d); Console.WriteLine(d.Name + " (slot " + d.Slot + "): " + Theme.Word(v) + " (" + v + "%)"); }
     }
 }
