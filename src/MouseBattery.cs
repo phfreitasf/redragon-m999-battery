@@ -4,12 +4,14 @@
 //   envia  04 1C 00 1A 02 00 ...   (byte1 = cmd + len; antes um ping 04 AA 00 AA)
 //   recebe 04 1C 00 1A 02 00 00 00 <bateria%> ...
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
@@ -25,30 +27,58 @@ static class Native {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+    [DllImport("hid.dll")] public static extern bool HidD_GetPreparsedData(SafeFileHandle h, out IntPtr p);
+    [DllImport("hid.dll")] public static extern bool HidD_FreePreparsedData(IntPtr p);
+    [DllImport("hid.dll")] public static extern int HidP_GetCaps(IntPtr p, out CAPS c);
     [StructLayout(LayoutKind.Sequential)] public struct IFD { public int cb; public Guid g; public int f; public IntPtr r; }
+    [StructLayout(LayoutKind.Sequential)] public struct CAPS {
+        public ushort Usage, UsagePage, InLen, OutLen, FeatLen;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 27)] public ushort[] rest;
+    }
+
+    // Caminhos (minúsculos) de todas as interfaces HID que contêm `match`.
+    public static List<string> HidPaths(string match) {
+        var list = new List<string>();
+        Guid g; HidD_GetHidGuid(out g);
+        IntPtr set = SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12);
+        try {
+            for (uint i = 0; ; i++) {
+                var f = new IFD(); f.cb = Marshal.SizeOf(f);
+                if (!SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref g, i, ref f)) return list;
+                int req; SetupDiGetDeviceInterfaceDetail(set, ref f, IntPtr.Zero, 0, out req, IntPtr.Zero);
+                IntPtr b = Marshal.AllocHGlobal(req);
+                try {
+                    Marshal.WriteInt32(b, IntPtr.Size == 8 ? 8 : 6);
+                    if (SetupDiGetDeviceInterfaceDetail(set, ref f, b, req, out req, IntPtr.Zero)) {
+                        string p = Marshal.PtrToStringUni(b + 4).ToLowerInvariant();
+                        if (p.Contains(match)) list.Add(p);
+                    }
+                } finally { Marshal.FreeHGlobal(b); }
+            }
+        } finally { SetupDiDestroyDeviceInfoList(set); }
+    }
+
+    public static SafeFileHandle Open(string path, bool overlapped) {
+        return CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, overlapped ? 0x40000000u : 0, IntPtr.Zero);
+    }
+
+    // Usage page << 16 | usage da coleção, ou 0.
+    public static uint Usage(string path) {
+        using (var h = Open(path, false)) {
+            IntPtr p; CAPS c;
+            if (h.IsInvalid || !HidD_GetPreparsedData(h, out p)) return 0;
+            HidP_GetCaps(p, out c); HidD_FreePreparsedData(p);
+            return (uint)c.UsagePage << 16 | c.Usage;
+        }
+    }
 }
 
 static class Mouse {
     const string Match = "vid_320f&pid_226f&mi_01&col02";
 
-    static string FindPath() {
-        Guid g; Native.HidD_GetHidGuid(out g);
-        IntPtr set = Native.SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12);
-        try {
-            for (uint i = 0; ; i++) {
-                var f = new Native.IFD(); f.cb = Marshal.SizeOf(f);
-                if (!Native.SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref g, i, ref f)) return null;
-                int req; Native.SetupDiGetDeviceInterfaceDetail(set, ref f, IntPtr.Zero, 0, out req, IntPtr.Zero);
-                IntPtr b = Marshal.AllocHGlobal(req);
-                try {
-                    Marshal.WriteInt32(b, IntPtr.Size == 8 ? 8 : 6);
-                    if (Native.SetupDiGetDeviceInterfaceDetail(set, ref f, b, req, out req, IntPtr.Zero)) {
-                        string p = Marshal.PtrToStringUni(b + 4);
-                        if (p.ToLowerInvariant().Contains(Match)) return p;
-                    }
-                } finally { Marshal.FreeHGlobal(b); }
-            }
-        } finally { Native.SetupDiDestroyDeviceInfoList(set); }
+    public static string FindPath() {
+        var l = Native.HidPaths(Match);
+        return l.Count > 0 ? l[0] : null;
     }
 
     static byte[] Cmd(byte cmd, byte len) {
@@ -81,6 +111,126 @@ static class Mouse {
                 }
             } catch { }
         }
+        return -1;
+    }
+}
+
+// Logitech (receptores Unifying / Nano / Lightspeed) via HID++. Cada receptor expõe duas coleções vendor 0xFF00:
+// usage 1 = relatório curto 0x10 (7 bytes), usage 2 = longo 0x11 (20 bytes). Aparelhos pareados ficam nos slots 1-6.
+//   receptor: 10 FF 83 B5 <20+slot-1>     -> pairing info, byte 11 = tipo (1 teclado, 2 mouse); erro 8F se slot vazio
+//   aparelho: 11 dd 00 0s <feature hi lo> -> getFeature, byte 4 = índice da feature (0 = não tem)
+//             0x1004 Unified Battery, fn 1 -> byte 4 = %      0x1000 Battery Status, fn 0 -> byte 4 = %
+// O nibble baixo do byte 3 (software id) casa resposta com pergunta.
+class Logi : IDisposable {
+    public class Device { public string Receiver, Name; public byte Slot; }
+
+    readonly FileStream shortW, longW;
+    readonly List<FileStream> readers = new List<FileStream>();
+    readonly Queue<byte[]> inbox = new Queue<byte[]>();
+    int swId;
+
+    // receiver = parte do caminho antes de "&col", igual para as duas coleções
+    static bool Pair(string receiver, out string sp, out string lp) {
+        sp = lp = null;
+        foreach (var p in Native.HidPaths(receiver)) {
+            uint u = Native.Usage(p);
+            if (u == 0xFF000001) sp = p; else if (u == 0xFF000002) lp = p;
+        }
+        return sp != null && lp != null;
+    }
+
+    Logi(string sp, string lp) {
+        // escrita síncrona num handle, leitura assíncrona em outro: no mesmo FileStream as respostas atrasam
+        shortW = new FileStream(Native.Open(sp, false), FileAccess.ReadWrite, 1, false);
+        longW = new FileStream(Native.Open(lp, false), FileAccess.ReadWrite, 1, false);
+        Pump(sp, 7); Pump(lp, 20);
+    }
+
+    void Pump(string path, int n) {
+        var fs = new FileStream(Native.Open(path, true), FileAccess.ReadWrite, 1, true);
+        readers.Add(fs);
+        Action next = null;
+        next = () => {
+            var b = new byte[n];
+            fs.ReadAsync(b, 0, n).ContinueWith(t => {
+                if (t.Status != TaskStatus.RanToCompletion) return;
+                lock (inbox) { inbox.Enqueue(b); Monitor.Pulse(inbox); }
+                next();
+            });
+        };
+        next();
+    }
+
+    public void Dispose() {
+        foreach (var f in readers) try { f.Dispose(); } catch { }
+        try { shortW.Dispose(); } catch { }
+        try { longW.Dispose(); } catch { }
+    }
+
+    static byte[] Msg(byte id, params byte[] p) {
+        var b = new byte[id == 0x10 ? 7 : 20]; b[0] = id; Array.Copy(p, 0, b, 1, p.Length); return b;
+    }
+
+    // Envia e espera a resposta; null em erro ou timeout (aparelho desligado).
+    byte[] Req(byte[] m) {
+        if (m[1] != 0xFF) { swId = swId % 15 + 1; m[3] = (byte)((m[3] & 0xF0) | swId); }
+        lock (inbox) inbox.Clear();
+        (m[0] == 0x10 ? shortW : longW).Write(m, 0, m.Length);
+        DateTime until = DateTime.UtcNow.AddSeconds(3); // aparelho dormindo leva ~1,5 s pra acordar
+        lock (inbox) {
+            while (true) {
+                while (inbox.Count > 0) {
+                    var r = inbox.Dequeue();
+                    if (r[1] != m[1]) continue;
+                    if (r[2] == m[2] && r[3] == m[3] && (m[1] != 0xFF || r[4] == m[4])) return r;
+                    if ((r[2] == 0x8F || r[2] == 0xFF) && r[3] == m[2] && r[4] == m[3]) return null;
+                }
+                int left = (int)(until - DateTime.UtcNow).TotalMilliseconds;
+                if (left <= 0) return null;
+                Monitor.Wait(inbox, left);
+            }
+        }
+    }
+
+    static readonly string[] Kinds = { null, "Teclado", "Mouse" };
+
+    public static List<Device> FindAll() {
+        var list = new List<Device>();
+        var seen = new HashSet<string>();
+        foreach (var p in Native.HidPaths("vid_046d")) {
+            int i = p.IndexOf("&col");
+            if (i < 0) continue;
+            string rcv = p.Substring(0, i);
+            if (!seen.Add(rcv)) continue;
+            string sp, lp;
+            if (!Pair(rcv, out sp, out lp)) continue;
+            try {
+                using (var s = new Logi(sp, lp))
+                    for (byte slot = 1; slot <= 6; slot++) {
+                        var r = s.Req(Msg(0x10, 0xFF, 0x83, 0xB5, (byte)(0x20 + slot - 1)));
+                        if (r == null || r.Length < 20) continue;
+                        string kind = r[11] < Kinds.Length ? Kinds[r[11]] : null;
+                        list.Add(new Device { Receiver = rcv, Slot = slot,
+                            Name = (kind ?? "Aparelho " + slot) + " Logitech" });
+                    }
+            } catch { }
+        }
+        return list;
+    }
+
+    // Retorna 0-100, ou -1 se não conseguiu ler.
+    public static int ReadBattery(Device d) {
+        string sp, lp;
+        if (!Pair(d.Receiver, out sp, out lp)) return -1;
+        try {
+            using (var s = new Logi(sp, lp)) {
+                byte[] r;
+                if ((r = s.Req(Msg(0x11, d.Slot, 0, 0x00, 0x10, 0x04))) != null && r[4] != 0 &&
+                    (r = s.Req(Msg(0x11, d.Slot, r[4], 0x10))) != null) return Math.Min((int)r[4], 100);
+                if ((r = s.Req(Msg(0x11, d.Slot, 0, 0x00, 0x10, 0x00))) != null && r[4] != 0 &&
+                    (r = s.Req(Msg(0x11, d.Slot, r[4], 0x00))) != null) return Math.Min((int)r[4], 100);
+            }
+        } catch { }
         return -1;
     }
 }
@@ -119,10 +269,11 @@ static class Theme {
 }
 
 class Flyout : Form {
-    int value = -1; DateTime? updated; readonly string font = Theme.FontName();
+    int value = -1; DateTime? updated; readonly string font = Theme.FontName(), label;
     public event Action RefreshRequested;
 
-    public Flyout() {
+    public Flyout(string label) {
+        this.label = label;
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true;
         StartPosition = FormStartPosition.Manual; DoubleBuffered = true;
         float s = DeviceDpi / 96f; ClientSize = new Size((int)(300 * s), (int)(150 * s));
@@ -166,7 +317,7 @@ class Flyout : Form {
 
         float pad = 20 * s;
         using (var f = new Font(font, 10.5f * s, FontStyle.Regular, GraphicsUnit.Pixel))
-        using (var b = new SolidBrush(sub)) g.DrawString("MOUSE REDRAGON", f, b, pad, pad - 2 * s);
+        using (var b = new SolidBrush(sub)) g.DrawString(label.ToUpperInvariant(), f, b, pad, pad - 2 * s);
 
         string big = value < 0 ? "--" : value.ToString();
         float bigY = pad + 12 * s;
@@ -196,7 +347,7 @@ class Flyout : Form {
             using (var path = Theme.Rounded(new RectangleF(pad, barY, Math.Max(barW * value / 100f, barH), barH), barH / 2))
             using (var b = new SolidBrush(lvl)) g.FillPath(b, path);
 
-        string status = value < 0 ? "Sem resposta — o mouse está desligado?"
+        string status = value < 0 ? "Sem resposta — está desligado?"
             : value <= 10 ? "Bateria muito baixa — carregue logo"
             : value <= 20 ? "Bateria baixa"
             : value <= 50 ? "Bateria média" : "Bateria boa";
@@ -209,25 +360,20 @@ class Flyout : Form {
     }
 }
 
-class TrayApp : ApplicationContext {
-    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+// Um ícone na bandeja por aparelho.
+class BatteryIcon {
     readonly NotifyIcon tray = new NotifyIcon();
-    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-    readonly Flyout flyout = new Flyout();
-    readonly ToolStripMenuItem autoItem;
+    readonly Flyout flyout;
+    readonly string label;
+    readonly Func<int> read;
     IntPtr lastIcon = IntPtr.Zero;
     int value = -1; DateTime? updated;
     int warnedAt = 101;
     volatile bool busy;
 
-    public TrayApp() {
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("Atualizar agora", null, (s, e) => Refresh());
-        autoItem = new ToolStripMenuItem("Iniciar com o Windows", null, (s, e) => ToggleAutostart());
-        autoItem.Checked = AutostartEnabled();
-        menu.Items.Add(autoItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Sair", null, (s, e) => { tray.Visible = false; Application.Exit(); });
+    public BatteryIcon(string label, Func<int> read, ContextMenuStrip menu) {
+        this.label = label; this.read = read;
+        flyout = new Flyout(label);
         tray.ContextMenuStrip = menu;
         tray.MouseClick += (s, e) => {
             if (e.Button != MouseButtons.Left) return;
@@ -236,16 +382,83 @@ class TrayApp : ApplicationContext {
         };
         flyout.RefreshRequested += Refresh;
         flyout.CreateControl();
-        SystemEvents.UserPreferenceChanged += (s, e) => { Redraw(); flyout.Invalidate(); };
-
         Redraw();
-        tray.Text = "Mouse Redragon: lendo...";
+        tray.Text = label + ": lendo...";
         tray.Visible = true;
-        timer.Interval = 60000;
-        timer.Tick += (s, e) => Refresh();
-        timer.Start();
-        Refresh();
     }
+
+    public void Hide() { tray.Visible = false; }
+    public void Restyle() { Redraw(); flyout.Invalidate(); }
+
+    public void Refresh() {
+        if (busy) return;
+        busy = true;
+        ThreadPool.QueueUserWorkItem(_ => {
+            int v = read();
+            busy = false;
+            try { flyout.BeginInvoke((Action)(() => Apply(v))); } catch { }
+        });
+    }
+
+    void Apply(int v) {
+        if (v >= 0) updated = DateTime.Now;
+        bool changed = v != value; value = v;
+        tray.Text = label + ": " + (v < 0 ? "sem resposta" : v + "%");
+        if (changed) Redraw();
+        flyout.SetValue(value, updated);
+
+        if (v >= 0) {
+            if (v > 25) warnedAt = 101;
+            int threshold = v <= 10 ? 10 : v <= 20 ? 20 : 101;
+            if (threshold < warnedAt) {
+                warnedAt = threshold;
+                tray.ShowBalloonTip(8000, "Bateria " + (v <= 10 ? "muito baixa" : "baixa") + ": " + label,
+                    label + " está com " + v + "%." + (v <= 10 ? " Carregue logo." : ""), ToolTipIcon.Warning);
+            }
+        }
+    }
+
+    void Redraw() {
+        var old = lastIcon;
+        lastIcon = TrayApp.RenderIcon(value, Theme.TaskbarLight);
+        tray.Icon = Icon.FromHandle(lastIcon);
+        if (old != IntPtr.Zero) Native.DestroyIcon(old);
+    }
+}
+
+class TrayApp : ApplicationContext {
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    readonly List<BatteryIcon> icons = new List<BatteryIcon>();
+    readonly ToolStripMenuItem autoItem;
+
+    public TrayApp() {
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("Atualizar agora", null, (s, e) => RefreshAll());
+        autoItem = new ToolStripMenuItem("Iniciar com o Windows", null, (s, e) => ToggleAutostart());
+        autoItem.Checked = AutostartEnabled();
+        menu.Items.Add(autoItem);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Sair", null, (s, e) => { foreach (var i in icons) i.Hide(); Application.Exit(); });
+
+        // ponytail: aparelhos procurados só na abertura; parear um novo pede reiniciar o app
+        var logi = Logi.FindAll();
+        // Redragon: aparece se o receptor estiver conectado, ou se não houver nada da Logitech (comportamento original)
+        if (Mouse.FindPath() != null || logi.Count == 0)
+            icons.Add(new BatteryIcon("Mouse Redragon", Mouse.ReadBattery, menu));
+        foreach (var d in logi) {
+            var dev = d;
+            icons.Add(new BatteryIcon(dev.Name, () => Logi.ReadBattery(dev), menu));
+        }
+        SystemEvents.UserPreferenceChanged += (s, e) => { foreach (var i in icons) i.Restyle(); };
+
+        timer.Interval = 60000;
+        timer.Tick += (s, e) => RefreshAll();
+        timer.Start();
+        RefreshAll();
+    }
+
+    void RefreshAll() { foreach (var i in icons) i.Refresh(); }
 
     bool AutostartEnabled() {
         using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("MouseBattery") != null;
@@ -257,41 +470,6 @@ class TrayApp : ApplicationContext {
             else k.SetValue("MouseBattery", "\"" + Application.ExecutablePath + "\"");
         }
         autoItem.Checked = AutostartEnabled();
-    }
-
-    void Refresh() {
-        if (busy) return;
-        busy = true;
-        ThreadPool.QueueUserWorkItem(_ => {
-            int v = Mouse.ReadBattery();
-            busy = false;
-            try { flyout.BeginInvoke((Action)(() => Apply(v))); } catch { }
-        });
-    }
-
-    void Apply(int v) {
-        if (v >= 0) updated = DateTime.Now;
-        bool changed = v != value; value = v;
-        tray.Text = v < 0 ? "Mouse Redragon: sem resposta" : "Mouse Redragon: " + v + "%";
-        if (changed) Redraw();
-        flyout.SetValue(value, updated);
-
-        if (v >= 0) {
-            if (v > 25) warnedAt = 101;
-            int threshold = v <= 10 ? 10 : v <= 20 ? 20 : 101;
-            if (threshold < warnedAt) {
-                warnedAt = threshold;
-                tray.ShowBalloonTip(8000, "Bateria do mouse " + (v <= 10 ? "muito baixa" : "baixa"),
-                    "O mouse Redragon está com " + v + "%." + (v <= 10 ? " Carregue logo." : ""), ToolTipIcon.Warning);
-            }
-        }
-    }
-
-    void Redraw() {
-        var old = lastIcon;
-        lastIcon = RenderIcon(value, Theme.TaskbarLight);
-        tray.Icon = Icon.FromHandle(lastIcon);
-        if (old != IntPtr.Zero) Native.DestroyIcon(old);
     }
 
     // Fonte pixel feita à mão: nítida no ícone de 16x16 (escala 100%).
@@ -336,7 +514,7 @@ class TrayApp : ApplicationContext {
         return bmp;
     }
 
-    static IntPtr RenderIcon(int v, bool light) {
+    public static IntPtr RenderIcon(int v, bool light) {
         int size = Math.Max(16, SystemInformation.SmallIconSize.Width);
         if (size % 16 == 0) {
             using (var px = RenderPixel16(v, light)) {

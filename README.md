@@ -54,6 +54,16 @@ O protocolo foi descoberto capturando com o [USBPcap](https://desowin.org/usbpca
 
 O 9º byte da resposta (índice 8) é a bateria em %. No exemplo, `0x59` = 89%.
 
+## Logitech
+
+Também lê teclados e mouses Logitech ligados num receptor Unifying, Nano ou Lightspeed. Cada aparelho ganha um ícone próprio na bandeja. Testado com o receptor Nano `VID_046D` / `PID_C534` e um teclado e um mouse que usam a feature HID++ `0x1000`.
+
+- Protocolo: HID++ nas coleções vendor `0xFF00` (relatório curto `0x10` e longo `0x11`), slots 1–6 do receptor
+- Bateria: feature `0x1004` (Unified Battery) ou `0x1000` (Battery Status), byte 4 da resposta = %
+- Não suportado: receptor Bolt, aparelhos HID++ 1.0 antigos e os que só informam a tensão (`0x1001`)
+- Os aparelhos são procurados quando o app abre. Se você parear um novo, reinicie o app
+- Diagnóstico no console: `tools\Listar.cs` (o comando de compilação está no topo do arquivo)
+
 ## Desinstalar
 
 Clique com o botão direito no ícone, desmarque "Iniciar com o Windows", clique em **Sair** e apague a pasta.
