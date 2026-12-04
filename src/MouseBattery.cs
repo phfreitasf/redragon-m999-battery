@@ -73,6 +73,21 @@ static class Native {
     }
 }
 
+// Log curto ao lado do .exe (log.txt), útil pra diagnosticar leituras que falham. Fica com no máximo ~200 KB.
+static class Log {
+    static readonly object gate = new object();
+    public static void Write(string msg) {
+        try {
+            lock (gate) {
+                string f = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "log.txt");
+                var fi = new FileInfo(f);
+                if (fi.Exists && fi.Length > 200 * 1024) File.Delete(f);
+                File.AppendAllText(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine);
+            }
+        } catch { }
+    }
+}
+
 static class Mouse {
     const string Match = "vid_320f&pid_226f&mi_01&col02";
 
@@ -81,8 +96,38 @@ static class Mouse {
         return l.Count > 0 ? l[0] : null;
     }
 
-    static byte[] Cmd(byte cmd, byte len) {
-        var b = new byte[64]; b[0] = 4; b[1] = (byte)(cmd + len); b[3] = cmd; b[4] = len; return b;
+    // Cabeçalho: 04 <soma> 00 <cmd> <len> <addr>; soma = cmd + len + addr. Nenhum comando usado aqui leva dados.
+    static byte[] Cmd(byte cmd, byte len, byte addr = 0) {
+        var b = new byte[64]; b[0] = 4; b[1] = (byte)(cmd + len + addr); b[3] = cmd; b[4] = len; b[5] = addr; return b;
+    }
+
+    // Sequência que o app oficial manda ao abrir (capturada com USBPcap). Só leituras de configuração e
+    // abre/fecha sessão (01/02): nada é gravado no mouse. Depois de o receptor ser ligado, ele só informa a
+    // bateria depois de receber essa sequência; antes disso o comando 1A fica sem resposta ou volta zerado.
+    static byte[][] InitSequence() {
+        var c19 = Cmd(0x19, 0); c19[1] = 0; // o app manda o 19 com o byte de soma zerado
+        return new[] {
+            Cmd(0xaa, 0), Cmd(0x01, 0), Cmd(0x03, 0x18, 0x00), Cmd(0x03, 0x0a, 0x18), Cmd(0x02, 0),
+            Cmd(0x01, 0), Cmd(0x07, 0x18, 0x00), Cmd(0x07, 0x18, 0x18), Cmd(0x07, 0x18, 0x30),
+            Cmd(0x07, 0x18, 0x48), Cmd(0x07, 0x18, 0x60), Cmd(0x07, 0x06, 0x78), Cmd(0x02, 0),
+            Cmd(0xaa, 0), Cmd(0x05, 0x01, 0x00), Cmd(0x05, 0x18, 0x00), Cmd(0x05, 0x18, 0x18),
+            Cmd(0x05, 0x18, 0x30), Cmd(0x05, 0x0f, 0x48), c19, Cmd(0xaa, 0),
+        };
+    }
+
+    // Envia um comando e espera a resposta com o mesmo código (byte 3). null se não vier.
+    // Escrita síncrona num handle, leitura assíncrona em outro: no mesmo FileStream as respostas atrasam.
+    static byte[] Send(FileStream w, FileStream fs, ref Task<int> pending, ref byte[] buf, byte[] cmd, int timeoutMs) {
+        w.Write(cmd, 0, 64);
+        DateTime until = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (true) {
+            int left = (int)(until - DateTime.UtcNow).TotalMilliseconds;
+            if (left <= 0 || !pending.Wait(left)) return null;
+            var r = buf;
+            buf = new byte[64];
+            pending = fs.ReadAsync(buf, 0, 64);
+            if (r[0] == 4 && r[3] == cmd[3]) return r;
+        }
     }
 
     // Retorna 0-100, ou -1 se não conseguiu ler.
@@ -90,26 +135,24 @@ static class Mouse {
         string path = FindPath();
         if (path == null) return -1;
         // FILE_FLAG_OVERLAPPED: leituras com timeout, sem travar thread se o mouse não responder
-        SafeFileHandle h = Native.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
-        if (h.IsInvalid) { h.Dispose(); return -1; }
+        SafeFileHandle h = Native.Open(path, true), wh = Native.Open(path, false);
+        if (h.IsInvalid || wh.IsInvalid) { h.Dispose(); wh.Dispose(); return -1; }
+        using (var w = new FileStream(wh, FileAccess.ReadWrite, 1, false))
         using (var fs = new FileStream(h, FileAccess.ReadWrite, 64, true)) {
             try {
                 var buf = new byte[64];
                 var pending = fs.ReadAsync(buf, 0, 64);
-                var ping = Cmd(0xaa, 0); ping[1] = 0xaa;
-                fs.WriteAsync(ping, 0, 64).Wait(1000);
-                Thread.Sleep(50);
-                fs.WriteAsync(Cmd(0x1a, 2), 0, 64).Wait(1000);
-                DateTime until = DateTime.UtcNow.AddSeconds(2);
-                while (DateTime.UtcNow < until) {
-                    int left = (int)(until - DateTime.UtcNow).TotalMilliseconds;
-                    if (left <= 0 || !pending.Wait(left)) break;
-                    if (pending.Result > 8 && buf[0] == 4 && buf[3] == 0x1a)
-                        return buf[8] <= 100 ? buf[8] : -1;
-                    buf = new byte[64];
-                    pending = fs.ReadAsync(buf, 0, 64);
-                }
-            } catch { }
+                Send(w, fs, ref pending, ref buf, Cmd(0xaa, 0), 500);
+                var r = Send(w, fs, ref pending, ref buf, Cmd(0x1a, 2), 1000);
+                if (r != null && r[8] > 0 && r[8] <= 100) return r[8];
+                Log.Write("Redragon: 1A " + (r == null ? "sem resposta" : "respondeu " + BitConverter.ToString(r, 0, 12)) + "; mandando inicialização");
+
+                // sem resposta ou zerado: faz a mesma inicialização do app oficial e tenta de novo
+                foreach (var c in InitSequence()) Send(w, fs, ref pending, ref buf, c, 300);
+                r = Send(w, fs, ref pending, ref buf, Cmd(0x1a, 2), 1000);
+                Log.Write("Redragon: depois da inicialização, 1A " + (r == null ? "sem resposta" : BitConverter.ToString(r, 0, 12)));
+                if (r != null && r[8] <= 100) return r[8];
+            } catch (Exception e) { Log.Write("Redragon: erro " + e.Message); }
         }
         return -1;
     }
@@ -386,7 +429,8 @@ class BatteryIcon {
             flyout.SetValue(value, updated); flyout.ShowNearTray(); Refresh();
         };
         flyout.RefreshRequested += Refresh;
-        flyout.CreateControl();
+        // Form escondido não cria o handle com CreateControl(); sem handle o BeginInvoke falha e o valor lido se perde
+        var unused = flyout.Handle;
         Redraw();
         tray.Text = label + ": lendo...";
         tray.Visible = true;
@@ -399,9 +443,12 @@ class BatteryIcon {
         if (busy) return;
         busy = true;
         ThreadPool.QueueUserWorkItem(_ => {
-            int v = read();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            int v = -1; string err = "";
+            try { v = read(); } catch (Exception e) { err = " erro: " + e.Message; }
             busy = false;
-            try { flyout.BeginInvoke((Action)(() => Apply(v))); } catch { }
+            Log.Write(label + " = " + v + " (" + sw.ElapsedMilliseconds + " ms)" + err);
+            try { flyout.BeginInvoke((Action)(() => Apply(v))); } catch (Exception e) { Log.Write("BeginInvoke: " + e.Message); }
         });
     }
 

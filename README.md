@@ -54,6 +54,10 @@ O protocolo foi descoberto capturando com o [USBPcap](https://desowin.org/usbpca
 
 O 9º byte da resposta (índice 8) é a bateria em %. No exemplo, `0x59` = 89%.
 
+Se o `1A` não responder ou voltar zerado, o programa repete a sequência que o app oficial manda ao abrir e tenta de novo, então o app da Redragon não precisa ficar aberto. A sequência é só de leituras de configuração (`03`, `05`, `07`), abertura e fechamento de sessão (`01`/`02`), `19` e `AA`: nenhum comando leva dados, então nada é gravado no mouse.
+
+Cada leitura é registrada em `log.txt`, ao lado do `.exe` (até ~200 KB).
+
 ## Logitech
 
 Também lê teclados e mouses Logitech ligados num receptor Unifying, Nano ou Lightspeed. Cada aparelho ganha um ícone próprio na bandeja. Testado com o receptor Nano `VID_046D` / `PID_C534` e um teclado e um mouse que usam a feature HID++ `0x1000`.
